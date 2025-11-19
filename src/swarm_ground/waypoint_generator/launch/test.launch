@@ -1,0 +1,18 @@
+ <launch>
+    <node pkg="waypoint_generator" name="waypoint_generator" type="waypoint_generator" output="screen">
+
+        <!-- <remap from="~odom" to="$(arg odom_topic)"/> -->
+
+
+        <remap from="~goal" to="/move_base_simple/goal"/>
+
+        <!-- <remap from="~traj_start_trigger" to="/traj_start_trigger" /> -->
+
+        <param name="waypoint_type" value="circle"/>
+
+    </node>
+
+    <!-- <node name="rviz" pkg="rviz" type="rviz" args="-d $(find waypoint_generator)/launch/default.rviz" required="true" /> -->
+
+ </launch> 
+

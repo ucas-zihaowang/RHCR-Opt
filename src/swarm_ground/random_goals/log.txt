@@ -1,0 +1,2 @@
+在这个ROS包中，launch_gen.py是生成随机目标；
+random_goals_node.cpp 是读取无人机的当前里程计信息，并随机分配目标，然后发布给无人机执行。

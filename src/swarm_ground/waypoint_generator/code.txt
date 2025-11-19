@@ -1,0 +1,314 @@
+#include <iostream>
+#include <vector>
+#include <cmath>
+#include <algorithm>
+#include "ortools/linear_solver/linear_solver.h"
+
+using namespace operations_research;
+
+struct Point {
+    double x, y;
+    Point(double x = 0, double y = 0) : x(x), y(y) {}
+};
+
+class DroneAssignmentSolver {
+private:
+    std::vector<Point> drones;
+    std::vector<Point> targets;
+    std::vector<std::vector<double>> distances;
+    int n;
+
+    // 计算欧几里得距离
+    double calculateDistance(const Point& p1, const Point& p2) {
+        return sqrt((p1.x - p2.x) * (p1.x - p2.x) + (p1.y - p2.y) * (p1.y - p2.y));
+    }
+
+    // 计算距离矩阵
+    void calculateDistanceMatrix() {
+        distances.resize(n, std::vector<double>(n));
+        for (int i = 0; i < n; i++) {
+            for (int j = 0; j < n; j++) {
+                distances[i][j] = calculateDistance(drones[i], targets[j]);
+            }
+        }
+    }
+
+public:
+    DroneAssignmentSolver(const std::vector<Point>& drone_positions, 
+                         const std::vector<Point>& target_positions) 
+        : drones(drone_positions), targets(target_positions) {
+        n = drones.size();
+        if (n != targets.size()) {
+            throw std::invalid_argument("Number of drones must equal number of targets");
+        }
+        calculateDistanceMatrix();
+    }
+
+    // 方法1：最小化最大距离与最小距离的差值
+    std::vector<int> solveMinMaxDifference() {
+        std::unique_ptr<MPSolver> solver(MPSolver::CreateSolver("SCIP"));
+        if (!solver) {
+            std::cerr << "Could not create solver SCIP" << std::endl;
+            return {};
+        }
+
+        // 决策变量：x[i][j] = 1 if drone i is assigned to target j
+        std::vector<std::vector<MPVariable*>> x(n, std::vector<MPVariable*>(n));
+        for (int i = 0; i < n; i++) {
+            for (int j = 0; j < n; j++) {
+                x[i][j] = solver->MakeBoolVar("x_" + std::to_string(i) + "_" + std::to_string(j));
+            }
+        }
+
+        // 辅助变量：最大距离和最小距离
+        MPVariable* max_dist = solver->MakeNumVar(0, solver->infinity(), "max_dist");
+        MPVariable* min_dist = solver->MakeNumVar(0, solver->infinity(), "min_dist");
+
+        // 约束1：每个无人机只能分配给一个目标
+        for (int i = 0; i < n; i++) {
+            MPConstraint* constraint = solver->MakeRowConstraint(1, 1);
+            for (int j = 0; j < n; j++) {
+                constraint->SetCoefficient(x[i][j], 1);
+            }
+        }
+
+        // 约束2：每个目标只能分配给一个无人机
+        for (int j = 0; j < n; j++) {
+            MPConstraint* constraint = solver->MakeRowConstraint(1, 1);
+            for (int i = 0; i < n; i++) {
+                constraint->SetCoefficient(x[i][j], 1);
+            }
+        }
+
+        // 约束3：定义最大距离
+        for (int i = 0; i < n; i++) {
+            MPConstraint* constraint = solver->MakeRowConstraint(-solver->infinity(), 0);
+            constraint->SetCoefficient(max_dist, -1);
+            for (int j = 0; j < n; j++) {
+                constraint->SetCoefficient(x[i][j], distances[i][j]);
+            }
+        }
+
+        // 约束4：定义最小距离
+        for (int i = 0; i < n; i++) {
+            MPConstraint* constraint = solver->MakeRowConstraint(0, solver->infinity());
+            constraint->SetCoefficient(min_dist, -1);
+            for (int j = 0; j < n; j++) {
+                constraint->SetCoefficient(x[i][j], distances[i][j]);
+            }
+        }
+
+        // 目标函数：最小化最大距离与最小距离的差值
+        MPObjective* objective = solver->MutableObjective();
+        objective->SetCoefficient(max_dist, 1);
+        objective->SetCoefficient(min_dist, -1);
+        objective->SetMinimization();
+
+        // 求解
+        const MPSolver::ResultStatus result_status = solver->Solve();
+
+        std::vector<int> assignment(n, -1);
+        if (result_status == MPSolver::OPTIMAL) {
+            std::cout << "Solution found!" << std::endl;
+            std::cout << "Objective value: " << solver->Objective().Value() << std::endl;
+            std::cout << "Max distance: " << max_dist->solution_value() << std::endl;
+            std::cout << "Min distance: " << min_dist->solution_value() << std::endl;
+
+            for (int i = 0; i < n; i++) {
+                for (int j = 0; j < n; j++) {
+                    if (x[i][j]->solution_value() > 0.5) {
+                        assignment[i] = j;
+                        break;
+                    }
+                }
+            }
+        } else {
+            std::cout << "No optimal solution found." << std::endl;
+        }
+
+        return assignment;
+    }
+
+    // 方法2：使用二次规划近似（线性化方差）
+    std::vector<int> solveMinVarianceApprox() {
+        std::unique_ptr<MPSolver> solver(MPSolver::CreateSolver("SCIP"));
+        if (!solver) {
+            std::cerr << "Could not create solver SCIP" << std::endl;
+            return {};
+        }
+
+        // 决策变量
+        std::vector<std::vector<MPVariable*>> x(n, std::vector<MPVariable*>(n));
+        for (int i = 0; i < n; i++) {
+            for (int j = 0; j < n; j++) {
+                x[i][j] = solver->MakeBoolVar("x_" + std::to_string(i) + "_" + std::to_string(j));
+            }
+        }
+
+        // 平均距离变量
+        MPVariable* avg_dist = solver->MakeNumVar(0, solver->infinity(), "avg_dist");
+        
+        // 偏差变量
+        std::vector<MPVariable*> deviation(n);
+        for (int i = 0; i < n; i++) {
+            deviation[i] = solver->MakeNumVar(-solver->infinity(), solver->infinity(), 
+                                            "dev_" + std::to_string(i));
+        }
+
+        // 绝对偏差变量
+        std::vector<MPVariable*> abs_deviation(n);
+        for (int i = 0; i < n; i++) {
+            abs_deviation[i] = solver->MakeNumVar(0, solver->infinity(), 
+                                                "abs_dev_" + std::to_string(i));
+        }
+
+        // 基本分配约束
+        for (int i = 0; i < n; i++) {
+            MPConstraint* constraint = solver->MakeRowConstraint(1, 1);
+            for (int j = 0; j < n; j++) {
+                constraint->SetCoefficient(x[i][j], 1);
+            }
+        }
+
+        for (int j = 0; j < n; j++) {
+            MPConstraint* constraint = solver->MakeRowConstraint(1, 1);
+            for (int i = 0; i < n; i++) {
+                constraint->SetCoefficient(x[i][j], 1);
+            }
+        }
+
+        // 平均距离约束
+        MPConstraint* avg_constraint = solver->MakeRowConstraint(0, 0);
+        avg_constraint->SetCoefficient(avg_dist, -n);
+        for (int i = 0; i < n; i++) {
+            for (int j = 0; j < n; j++) {
+                avg_constraint->SetCoefficient(x[i][j], distances[i][j]);
+            }
+        }
+
+        // 偏差约束
+        for (int i = 0; i < n; i++) {
+            MPConstraint* dev_constraint = solver->MakeRowConstraint(0, 0);
+            dev_constraint->SetCoefficient(deviation[i], 1);
+            dev_constraint->SetCoefficient(avg_dist, -1);
+            for (int j = 0; j < n; j++) {
+                dev_constraint->SetCoefficient(x[i][j], distances[i][j]);
+            }
+        }
+
+        // 绝对偏差约束
+        for (int i = 0; i < n; i++) {
+            // abs_deviation[i] >= deviation[i]
+            MPConstraint* abs_pos = solver->MakeRowConstraint(0, solver->infinity());
+            abs_pos->SetCoefficient(abs_deviation[i], 1);
+            abs_pos->SetCoefficient(deviation[i], -1);
+
+            // abs_deviation[i] >= -deviation[i]
+            MPConstraint* abs_neg = solver->MakeRowConstraint(0, solver->infinity());
+            abs_neg->SetCoefficient(abs_deviation[i], 1);
+            abs_neg->SetCoefficient(deviation[i], 1);
+        }
+
+        // 目标函数：最小化绝对偏差之和（作为方差的近似）
+        MPObjective* objective = solver->MutableObjective();
+        for (int i = 0; i < n; i++) {
+            objective->SetCoefficient(abs_deviation[i], 1);
+        }
+        objective->SetMinimization();
+
+        // 求解
+        const MPSolver::ResultStatus result_status = solver->Solve();
+
+        std::vector<int> assignment(n, -1);
+        if (result_status == MPSolver::OPTIMAL) {
+            std::cout << "Solution found!" << std::endl;
+            std::cout << "Objective value (sum of absolute deviations): " << solver->Objective().Value() << std::endl;
+            std::cout << "Average distance: " << avg_dist->solution_value() << std::endl;
+
+            for (int i = 0; i < n; i++) {
+                for (int j = 0; j < n; j++) {
+                    if (x[i][j]->solution_value() > 0.5) {
+                        assignment[i] = j;
+                        break;
+                    }
+                }
+            }
+        } else {
+            std::cout << "No optimal solution found." << std::endl;
+        }
+
+        return assignment;
+    }
+
+    // 计算分配结果的统计信息
+    void printAssignmentStats(const std::vector<int>& assignment) {
+        if (assignment.empty() || assignment[0] == -1) {
+            std::cout << "No valid assignment to analyze." << std::endl;
+            return;
+        }
+
+        std::vector<double> flight_distances;
+        double total_distance = 0;
+
+        std::cout << "\nAssignment details:" << std::endl;
+        for (int i = 0; i < n; i++) {
+            double dist = distances[i][assignment[i]];
+            flight_distances.push_back(dist);
+            total_distance += dist;
+            
+            std::cout << "Drone " << i << " -> Target " << assignment[i] 
+                      << ", Distance: " << dist << std::endl;
+        }
+
+        double mean_distance = total_distance / n;
+        double variance = 0;
+        for (double dist : flight_distances) {
+            variance += (dist - mean_distance) * (dist - mean_distance);
+        }
+        variance /= n;
+
+        std::cout << "\nStatistics:" << std::endl;
+        std::cout << "Mean distance: " << mean_distance << std::endl;
+        std::cout << "Variance: " << variance << std::endl;
+        std::cout << "Standard deviation: " << sqrt(variance) << std::endl;
+        std::cout << "Min distance: " << *std::min_element(flight_distances.begin(), flight_distances.end()) << std::endl;
+        std::cout << "Max distance: " << *std::max_element(flight_distances.begin(), flight_distances.end()) << std::endl;
+    }
+};
+
+int main() {
+    // 示例数据
+    std::vector<Point> drones = {
+        Point(0, 0),
+        Point(1, 1),
+        Point(2, 0),
+        Point(3, 1),
+        Point(1, 3)
+    };
+
+    std::vector<Point> targets = {
+        Point(4, 4),
+        Point(0, 4),
+        Point(4, 0),
+        Point(2, 2),
+        Point(1, 0)
+    };
+
+    try {
+        DroneAssignmentSolver solver(drones, targets);
+
+        std::cout << "=== Method 1: Minimize Max-Min Distance Difference ===" << std::endl;
+        std::vector<int> assignment1 = solver.solveMinMaxDifference();
+        solver.printAssignmentStats(assignment1);
+
+        std::cout << "\n=== Method 2: Minimize Variance Approximation ===" << std::endl;
+        std::vector<int> assignment2 = solver.solveMinVarianceApprox();
+        solver.printAssignmentStats(assignment2);
+
+    } catch (const std::exception& e) {
+        std::cerr << "Error: " << e.what() << std::endl;
+        return 1;
+    }
+
+    return 0;
+}
